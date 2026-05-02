@@ -6,14 +6,16 @@ from typing import Dict, List, Tuple
 class ScenarioConfig:
     """
     Central configuration for the secure satellite communication architecture simulator.
-    This keeps the existing fields used by the rest of the project, while also adding
-    physics-based Doppler parameters and simple constellation controls.
+
+    This version keeps your old scenario knobs, but adds a true time-stepped LEO
+    mobility model so every satellite has changing latitude, longitude, elevation,
+    range, radial velocity and Doppler shift over time.
     """
 
     # Scenario identity
     name: str
 
-    # Existing system / performance knobs (kept for compatibility)
+    # Existing system / performance knobs
     latency_scale: float = 1.0
     jitter_scale: float = 1.0
     loss_scale: float = 1.0
@@ -25,17 +27,18 @@ class ScenarioConfig:
     traffic_mbps: float = 50.0
 
     # ------------------------------------------------------------------
-    # Physics-based LEO / Doppler parameters
+    # Time-stepped LEO / Doppler model
     # ------------------------------------------------------------------
-
-    # Toggle for physical Doppler modelling
     use_physical_doppler: bool = True
 
-    # Carrier frequency used for Doppler calculation
-    # Example S-band ~ 2.2 GHz
-    carrier_frequency_hz: float = 2.2e9
+    # Simulation clock
+    simulation_duration_s: int = 900       # 15 minutes
+    simulation_step_s: int = 30            # 30-second step
 
-    # Orbit / Earth parameters
+    # RF carrier frequency used in Doppler equation: f_d = (v_r / c) f_c
+    carrier_frequency_hz: float = 2.2e9    # S-band example
+
+    # Earth / orbit constants
     earth_radius_km: float = 6371.0
     leo_altitude_km: float = 550.0
     earth_rotation_rad_s: float = 7.2921159e-5
@@ -44,36 +47,34 @@ class ScenarioConfig:
     # Constellation layout
     orbital_planes: int = 3
     satellites_per_plane: int = 4
+    orbital_inclination_deg: float = 53.0
 
-    # Ground stations for UK-centric use case analysis
-    # (name, latitude_deg, longitude_deg)
+    # Dynamic ground attachment
+    # The topology dynamically connects each ground station to the best satellites
+    # at the selected time step. This is more realistic than fixed GS->SAT edges.
+    ground_links_per_station: int = 2
+    min_elevation_deg: float = 5.0
+
+    # UK-centric ground stations: (name, latitude_deg, longitude_deg)
     ground_station_coords: Tuple[Tuple[str, float, float], ...] = (
         ("GS-London", 51.5074, -0.1278),
         ("GS-Edinburgh", 55.9533, -3.1883),
         ("GS-Belfast", 54.5973, -5.9301),
     )
 
-    # Link shaping / abstraction knobs
+    # Link abstraction knobs
     ground_link_capacity_mbps_range: Tuple[float, float] = (120.0, 260.0)
     intersat_link_capacity_mbps_range: Tuple[float, float] = (220.0, 520.0)
-
-    # Jitter and non-Doppler loss are still abstracted because the project is
-    # comparative, not full RF/PHY reconstruction.
     sat_link_jitter_ms_range: Tuple[float, float] = (0.15, 0.80)
     ground_link_jitter_ms_range: Tuple[float, float] = (0.30, 1.50)
-
     base_link_loss_range: Tuple[float, float] = (0.002, 0.012)
     ground_extra_loss_range: Tuple[float, float] = (0.001, 0.008)
 
-    # Doppler-to-impairment mapping used by downstream BB84 abstraction.
-    # This keeps compatibility with your existing qkd.py which expects
-    # "path_doppler_penalty" as a moderate scalar rather than raw Hz.
-    doppler_penalty_scale: float = 1.0 / 5000.0  # Hz -> penalty scaling
+    # Doppler-to-impairment mapping used by BB84 abstraction
+    doppler_penalty_scale: float = 1.0 / 5000.0
     doppler_latency_scale_ms_per_khz: float = 0.015
 
-    # Optional scenario-level disturbance terms
-    # These let stressed/extreme cases remain visibly different even with
-    # physical Doppler enabled.
+    # Scenario-level disturbance terms
     additional_doppler_noise_hz: float = 0.0
     atmospheric_loss_bias: float = 0.0
 
@@ -90,7 +91,6 @@ SCENARIOS: Dict[str, ScenarioConfig] = {
         pqc_sig_ms=4.0,
         classical_setup_ms=2.5,
         traffic_mbps=50.0,
-        carrier_frequency_hz=2.2e9,
         additional_doppler_noise_hz=0.0,
         atmospheric_loss_bias=0.0,
     ),
@@ -105,7 +105,6 @@ SCENARIOS: Dict[str, ScenarioConfig] = {
         pqc_sig_ms=5.2,
         classical_setup_ms=3.0,
         traffic_mbps=70.0,
-        carrier_frequency_hz=2.2e9,
         additional_doppler_noise_hz=2500.0,
         atmospheric_loss_bias=0.004,
     ),
@@ -120,7 +119,6 @@ SCENARIOS: Dict[str, ScenarioConfig] = {
         pqc_sig_ms=6.0,
         classical_setup_ms=3.5,
         traffic_mbps=90.0,
-        carrier_frequency_hz=2.2e9,
         additional_doppler_noise_hz=6000.0,
         atmospheric_loss_bias=0.010,
     ),

@@ -14,28 +14,28 @@ from topology import LEONetwork
 
 def _select_effective_doppler_hz(pm: dict) -> float:
     """
-    Select the Doppler value to inject into BB84.
-
-    We use peak path Doppler as the main impairment driver because synchronization
-    and tracking performance are usually dominated by the worst instantaneous or
-    worst-link Doppler condition rather than the sum of all link Dopplers.
-
-    Fallback order:
-      1. path_doppler_hz_peak
-      2. path_doppler_hz_total
-      3. reconstruct from path_doppler_penalty
+    Select the Doppler value injected into BB84.
+    Peak path Doppler is used because tracking and synchronization are usually
+    dominated by the worst link in the path.
     """
-    if "path_doppler_hz_peak" in pm and pm["path_doppler_hz_peak"] is not None:
+    if pm.get("path_doppler_hz_peak") is not None:
         return float(pm["path_doppler_hz_peak"])
-
-    if "path_doppler_hz_total" in pm and pm["path_doppler_hz_total"] is not None:
+    if pm.get("path_doppler_hz_total") is not None:
         return float(pm["path_doppler_hz_total"])
-
-    # Backward compatibility fallback
-    if "path_doppler_penalty" in pm and pm["path_doppler_penalty"] is not None:
+    if pm.get("path_doppler_penalty") is not None:
         return float(pm["path_doppler_penalty"]) * 5000.0
-
     return 0.0
+
+
+def _time_for_run(scenario: ScenarioConfig, run_index: int, total_runs: int) -> float:
+    """
+    Spread runs across the orbital pass instead of always using t=0.
+    This makes each run sample a different satellite longitude/latitude state.
+    """
+    if total_runs <= 1:
+        return 0.0
+    frac = run_index / max(1, total_runs - 1)
+    return frac * scenario.simulation_duration_s
 
 
 def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> pd.DataFrame:
@@ -44,8 +44,10 @@ def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> 
     qkd_sim = BB84Simulator(seed=seed, use_qiskit=True)
 
     for i in range(runs):
+        time_s = _time_for_run(scenario, i, runs)
+
         topo = LEONetwork(seed=seed + i)
-        topo.assign_link_profiles(scenario)
+        topo.assign_link_profiles(scenario, time_s=time_s)
 
         src, dst = topo.random_ground_pair()
         path = topo.shortest_path(src, dst)
@@ -58,8 +60,8 @@ def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> 
         qkd = qkd_sim.simulate(
             n_qubits=scenario.qkd_qubits,
             channel_loss=pm["path_loss_prob"],
-            doppler_penalty=pm["path_doppler_penalty"],   # kept for compatibility
-            doppler_hz=effective_doppler_hz,              # new direct physical input
+            doppler_penalty=pm["path_doppler_penalty"],
+            doppler_hz=effective_doppler_hz,
             eavesdrop_probability=eavesdrop_prob,
         )
 
@@ -75,6 +77,13 @@ def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> 
             pqc=pqc,
             qkd=qkd,
         )
+
+        # Collect node geo for source/destination and path satellites
+        source_state = topo.node_states[src]
+        destination_state = topo.node_states[dst]
+        path_satellites = [n for n in path if n.startswith("SAT-")]
+        first_sat = path_satellites[0] if path_satellites else None
+        first_sat_state = topo.node_states[first_sat] if first_sat else None
 
         for use_case in USE_CASES:
             for r in results:
@@ -102,17 +111,19 @@ def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> 
                     {
                         "scenario": scenario.name,
                         "run": i,
+                        "time_s": time_s,
                         "source": src,
+                        "source_latitude_deg": source_state.latitude_deg,
+                        "source_longitude_deg": source_state.longitude_deg,
                         "destination": dst,
+                        "destination_latitude_deg": destination_state.latitude_deg,
+                        "destination_longitude_deg": destination_state.longitude_deg,
+                        "first_satellite": first_sat or "none",
+                        "first_satellite_latitude_deg": first_sat_state.latitude_deg if first_sat_state else None,
+                        "first_satellite_longitude_deg": first_sat_state.longitude_deg if first_sat_state else None,
                         "path": " -> ".join(path),
-
-                        # Existing path metrics
                         **pm,
-
-                        # New explicit experiment-level Doppler field actually used by BB84
                         "effective_doppler_hz": effective_doppler_hz,
-
-                        # Scheme-level outputs
                         "scheme": r.scheme,
                         "session_latency_ms": r.session_latency_ms,
                         "secure_throughput_mbps": r.secure_throughput_mbps,
@@ -120,25 +131,24 @@ def run_experiment(scenario: ScenarioConfig, runs: int = 20, seed: int = 42) -> 
                         "security_score": r.security_score,
                         "migration_score": r.migration_score,
                         "detected_attack": r.detected_attack,
-
-                        # Use-case evaluation
                         "use_case": use_case["name"],
                         "composite_score": composite_score,
-
-                        # QKD details
                         "qber": qber_value,
                         "sifted_key_bits": sifted_key_bits,
                         "final_key_bits": final_key_bits,
                         "qkd_protocol_latency_ms": qkd_protocol_latency_ms,
                         "qkd_backend": qkd_backend,
-
-                        # PQC details
                         "pqc_total_latency_ms": pqc.total_latency_ms,
                         "pqc_mode": pqc.mode,
                     }
                 )
 
     return pd.DataFrame(rows)
+
+
+def generate_mobility_trace(scenario: ScenarioConfig, seed: int = 42) -> pd.DataFrame:
+    topo = LEONetwork(seed=seed)
+    return topo.mobility_trace(scenario)
 
 
 def save_results(df: pd.DataFrame, output_dir: str | Path = "results") -> tuple[Path, Path]:
@@ -161,13 +171,13 @@ def save_results(df: pd.DataFrame, output_dir: str | Path = "results") -> tuple[
             composite_score=("composite_score", "mean"),
             detected_attack_rate=("detected_attack", "mean"),
             qber=("qber", "mean"),
-
-            # New physical Doppler summaries
             effective_doppler_hz=("effective_doppler_hz", "mean"),
             path_doppler_hz_peak=("path_doppler_hz_peak", "mean"),
             path_doppler_hz_total=("path_doppler_hz_total", "mean"),
+            path_signed_doppler_hz_total=("path_signed_doppler_hz_total", "mean"),
             path_avg_radial_velocity_mps=("path_avg_radial_velocity_mps", "mean"),
             path_avg_elevation_deg=("path_avg_elevation_deg", "mean"),
+            path_visibility_ratio=("path_visibility_ratio", "mean"),
         )
     )
 
